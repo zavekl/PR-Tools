@@ -1,0 +1,48 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Xcode and Swift build products
+/DerivedData/
+/.build/
+/build/
+*.app/
+*.dSYM/
+*.xcarchive/
+*.xcresult/
+*.xcuserstate
+xcuserdata/
+.swiftpm/configuration/
+.swiftpm/xcode/xcuserdata/
+
+# Local settings and credentials
+.env
+.env.*
+!.env.example
+*.local.xcconfig
+*.local.json
+*.local.plist
+*.key
+*.pem
+*.p12
+*.pfx
+*.mobileprovision
+*.provisionprofile
+secrets/
+credentials/
+.codex/
+.agents/
+.copilot/
+.aws/
+
+# Local work, MR data, logs and transcripts
+/work/
+/jobs/
+/worktrees/
+*.log
+retours.txt
+resultat.md
+terminal-resultat.md
+terminal-running
+terminal-status
