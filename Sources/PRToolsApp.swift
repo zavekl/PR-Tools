@@ -55,7 +55,7 @@ final class WidgetDelegate: NSObject, NSApplicationDelegate {
         polling = Task { [model] in
             while !Task.isCancelled {
                 await model.refresh()
-                try? await Task.sleep(for: .seconds(45))
+                try? await Task.sleep(for: .seconds(300))
             }
         }
         terminalPolling = Task { [model] in
@@ -195,11 +195,12 @@ final class PanelController: NSObject {
         withObservationTracking {
             _ = model.items
             _ = model.notice
-            _ = model.halo
+            _ = model.summary(minimal: !expanded).halo
             _ = model.config.example
             _ = model.unreadCount
             _ = model.screenID
             _ = model.shortcut
+            _ = model.collapsedSections
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
@@ -229,10 +230,11 @@ final class PanelController: NSObject {
 
     func showSettings() {
         if settingsWindow == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 510),
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 520),
                                   styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
             window.title = "Réglages PR Tools"
             window.isReleasedWhenClosed = false
+            window.contentMinSize = NSSize(width: 620, height: 420)
             window.contentView = NSHostingView(rootView: SettingsView(model: model))
             window.center()
             settingsWindow = window

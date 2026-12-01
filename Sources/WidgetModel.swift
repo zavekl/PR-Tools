@@ -9,6 +9,7 @@ final class WidgetModel {
     private static let seenKey = "seen.v1"
     private static let attemptedKey = "attempted.v1"
     private static let unreadKey = "unread.v1"
+    private static let collapsedSectionsKey = "collapsedMRSections"
 
     var config: Configuration {
         didSet { if let data = try? JSONEncoder().encode(config) { defaults.set(data, forKey: Self.configKey) } }
@@ -21,6 +22,9 @@ final class WidgetModel {
     var pinned: Bool { didSet { defaults.set(pinned, forKey: "pinned") } }
     var screenID: String { didSet { defaults.set(screenID, forKey: "screenID") } }
     var opacity: Double { didSet { defaults.set(opacity, forKey: "opacity") } }
+    private(set) var collapsedSections: Set<MRSection> {
+        didSet { defaults.set(collapsedSections.map(\.rawValue).sorted(), forKey: Self.collapsedSectionsKey) }
+    }
 
     private let defaults: UserDefaults
     private var user = 0
@@ -49,7 +53,8 @@ final class WidgetModel {
         shortcut = defaults.string(forKey: "shortcut").flatMap(GlobalShortcut.init(rawValue:)) ?? .controlShiftM
         pinned = defaults.bool(forKey: "pinned")
         screenID = defaults.string(forKey: "screenID") ?? ""
-        opacity = defaults.object(forKey: "opacity") == nil ? 0.55 : min(0.9, max(0.45, defaults.double(forKey: "opacity")))
+        opacity = defaults.object(forKey: "opacity") == nil ? 0.55 : min(1, max(0, defaults.double(forKey: "opacity")))
+        collapsedSections = Set((defaults.stringArray(forKey: Self.collapsedSectionsKey) ?? []).compactMap(MRSection.init(rawValue:)))
         for key in Array(jobs.keys) where jobs[key]?.status == .running {
             jobs[key]?.status = .error
             jobs[key]?.message = "L’exécution a été interrompue. Clique sur la MR pour réessayer."
@@ -57,15 +62,76 @@ final class WidgetModel {
         if config.example { loadExample() }
     }
 
-    var halo: Halo {
-        if firstQuestion != nil { return .question }
-        if !unread.isEmpty { return .new }
-        if items.contains(where: { item in item.roles.contains { status(item, $0) == .running } }) { return .working }
-        return .idle
+    struct Summary {
+        let count: Int
+        let halo: Halo
+        let question: (MRItem, Role)?
     }
 
-    var firstQuestion: (MRItem, Role)? {
-        for item in items {
+    func summary(minimal: Bool) -> Summary {
+        let visible = minimal ? items.filter { !$0.request.draft } : items
+        let question = firstQuestion(in: visible)
+        let newNotifications = visible.flatMap { item in
+            notifications(for: item).filter { unread.contains(notificationKey(for: item, event: $0)) }
+        }
+        let halo: Halo
+        if question != nil {
+            halo = .question
+        } else if visible.contains(where: needsApprovalNotification) {
+            halo = .approval
+        } else if newNotifications.contains(where: \.isFeedback) {
+            halo = .feedback
+        } else if newNotifications.contains(.review) {
+            halo = .new
+        } else if visible.contains(where: { item in item.roles.contains { status(item, $0) == .running } }) {
+            halo = .working
+        } else {
+            halo = .idle
+        }
+        return Summary(count: visible.count, halo: halo, question: question)
+    }
+
+    private func notifications(for item: MRItem) -> [MRNotification] {
+        let needsAction = item.roles.contains(.assignee) && status(item, .assignee) == .todo
+        return item.notifications(for: user, assigneeNeedsAction: needsAction)
+    }
+
+    private func notificationPrefix(for item: MRItem) -> String {
+        let account = config.example ? "demo" : "\(config.server)|\(user)"
+        return "\(account)|\(item.id)|"
+    }
+
+    private func notificationKey(for item: MRItem, event: MRNotification) -> String {
+        notificationPrefix(for: item) + event.key
+    }
+
+    private var currentNotificationKeys: Set<String> {
+        Set(items.flatMap { item in notifications(for: item).map { notificationKey(for: item, event: $0) } })
+    }
+
+    private func updateNotifications() {
+        let current = currentNotificationKeys
+        let pendingPrefixes = items.filter { $0.roles.contains(.assignee) && $0.discussions == nil }
+            .map { notificationPrefix(for: $0) + "assignee-feedback:" }
+        unread = unread.filter { key in current.contains(key) || pendingPrefixes.contains { key.hasPrefix($0) } }
+            .union(current.subtracting(seen))
+        seen.formUnion(current)
+    }
+
+    private func needsApprovalNotification(_ item: MRItem) -> Bool {
+        item.roles.contains(.reviewer) && status(item, .reviewer) == .readyToApprove
+            && jobs[key(item, .reviewer)]?.approvalSeen != true
+    }
+
+    func openForApproval(_ item: MRItem) {
+        guard !config.example, item.request.url.scheme == "https" else { return }
+        if NSWorkspace.shared.open(item.request.url) {
+            jobs[key(item, .reviewer)]?.approvalSeen = true
+        }
+    }
+
+    private func firstQuestion(in visible: [MRItem]) -> (MRItem, Role)? {
+        for item in visible {
             if let role = Role.allCases.first(where: { item.roles.contains($0) && status(item, $0) == .question }) {
                 return (item, role)
             }
@@ -73,13 +139,28 @@ final class WidgetModel {
         return nil
     }
 
-    var unreadCount: Int { unread.count }
+    var unreadCount: Int { unread.intersection(currentNotificationKeys).count }
+
+    func toggleSection(_ section: MRSection) {
+        if collapsedSections.contains(section) {
+            collapsedSections.remove(section)
+        } else {
+            collapsedSections.insert(section)
+        }
+    }
+
+    var repositoryProjects: [RepositoryProject] {
+        config.repositoryProjects(for: config.example ? [] : items.map(\.request))
+    }
 
     func status(_ item: MRItem, _ role: Role) -> MRStatus {
         if config.example { return demoJobs[key(item, role)] ?? .waiting }
         let feedback = item.feedback(by: user, role: role)
         guard let job = jobs[key(item, role)] else { return feedback.status }
         if job.status == .running || job.status == .question { return job.status }
+        if job.status == .readyToApprove || job.status == .changesRequested {
+            return item.request.draft ? .waiting : job.version == item.request.sha ? job.status : .verify
+        }
         if job.status == .sent && job.version != item.request.sha { return .verify }
         if job.version == feedback.version || job.version == item.request.sha {
             if job.status == .sent && feedback.status == .verify { return .verify }
@@ -119,18 +200,31 @@ final class WidgetModel {
         if example { loadExample() }
     }
 
+    func connect(server: String, useGlab: Bool) {
+        if config.server != server || (config.useGlab == true) != useGlab {
+            generation = UUID()
+            items = []
+            unread = []
+        }
+        config.server = server
+        config.useGlab = useGlab
+        switchSource(example: false)
+    }
+
     func refresh() async {
         guard !config.example, !refreshing else { return }
         guard let gitlab = client() else { return }
         let current = generation
         let server = config.server
         refreshing = true
-        defer { refreshing = false }
+        defer {
+            refreshing = false
+            if current != generation, !config.example { Task { await refresh() } }
+        }
         do {
-            async let identity = gitlab.user()
-            async let reviewing = gitlab.requests(.reviewer)
-            async let assigned = gitlab.requests(.assignee)
-            let (userID, review, own) = try await (identity, reviewing, assigned)
+            let userID = try await gitlab.user()
+            let review = try await gitlab.requests(.reviewer, user: userID)
+            let own = try await gitlab.requests(.assignee, user: userID)
             var found: [String: MRItem] = [:]
             for (role, requests) in [(Role.reviewer, review), (.assignee, own)] {
                 for request in requests {
@@ -141,16 +235,14 @@ final class WidgetModel {
             guard current == generation, !config.example, server == config.server else { return }
             user = userID
             let previous = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
-            let seenNow = Set(found.values.flatMap { item in
-                item.roles.map { "\(server)|\(userID)|\(item.id)|\($0.rawValue)" }
-            })
-            unread = unread.intersection(seenNow).union(seenNow.subtracting(seen))
-            seen.formUnion(seenNow)
             items = found.values.map { item in
                 var item = item
                 if let old = previous[item.id], old.request.sha == item.request.sha { item.discussions = old.discussions }
                 return item
             }.sorted { $0.request.title.localizedStandardCompare($1.request.title) == .orderedAscending }
+            defer {
+                if current == generation, !config.example, server == config.server { updateNotifications() }
+            }
             notice = nil
             try await refreshDiscussions(gitlab, current: current, server: server)
             startNextIfNeeded()
@@ -169,6 +261,13 @@ final class WidgetModel {
             if let position = items.firstIndex(where: { $0.id == item.id && $0.request.sha == item.request.sha }) {
                 items[position].discussions = discussions
             }
+            let id = key(item, .reviewer)
+            if jobs[id]?.status == .readyToApprove,
+               let state = try? await gitlab.reviewerState(for: item.request, user: user),
+               current == generation {
+                if state == "approved" { jobs[id]?.status = .waiting }
+                if state == "requested_changes" { jobs[id]?.status = .changesRequested }
+            }
         }
     }
 
@@ -177,15 +276,14 @@ final class WidgetModel {
         startNextIfNeeded()
     }
 
-    func setRepository(_ url: URL, for item: MRItem) {
-        config.repositories[config.projectKey(item.request)] = url.path
+    func setRepository(_ url: URL, for project: RepositoryProject) {
+        config.setRepository(url, for: project)
         startNextIfNeeded()
     }
 
-    func setProjectAutomation(_ enabled: Bool, item: MRItem) {
-        let project = config.projectKey(item.request)
-        if enabled { config.automatedProjects.insert(project) }
-        else { config.automatedProjects.remove(project) }
+    func setProjectAutomation(_ enabled: Bool, project: RepositoryProject) {
+        if enabled { config.automatedProjects.insert(project.id) }
+        else { config.automatedProjects.remove(project.id) }
         startNextIfNeeded()
     }
 
@@ -194,24 +292,27 @@ final class WidgetModel {
               (try? Copilot.executable(config.cliPath)) != nil else { return }
         for item in items {
             let project = config.projectKey(item.request)
-            guard item.discussions != nil, config.automatedProjects.contains(project), config.repositories[project] != nil,
-                  !item.roles.contains(where: { status(item, $0) == .question }) else { continue }
-            for role in [Role.assignee, .reviewer] where item.roles.contains(role) {
-                guard status(item, role) == .todo,
-                      let version = item.feedback(by: user, role: role).version,
-                      !attempted.contains(key(item, role) + ":" + version) else { continue }
-                start(item, role: role)
-                return
-            }
+            guard !item.request.draft, item.roles.contains(.reviewer), let discussions = item.discussions,
+                  config.automatedProjects.contains(project), config.repositories[project] != nil,
+                  status(item, .reviewer) == .todo, jobs[key(item, .reviewer)] == nil,
+                  !attempted.contains(firstReviewKey(item)),
+                  !discussions.flatMap(\.notes).contains(where: { $0.author.id == user && !$0.system }) else { continue }
+            start(item, role: .reviewer, firstReview: true)
+            return
         }
     }
 
-    func start(_ item: MRItem, role: Role) {
+    private func firstReviewKey(_ item: MRItem) -> String {
+        "first-review:\(key(item, .reviewer)):\(user)"
+    }
+
+    func start(_ item: MRItem, role: Role, firstReview: Bool = false) {
         let id = key(item, role)
         switch status(item, role) {
         case .running: return
         case .question: openChat(item, role: role); return
-        case .sent: notice = "Retour envoyé. La MR attend un correctif."; return
+        case .sent, .changesRequested: notice = "Retour envoyé. La MR attend un correctif."; return
+        case .readyToApprove: openForApproval(item); return
         default: break
         }
         if config.example {
@@ -222,7 +323,7 @@ final class WidgetModel {
             }
             return
         }
-        guard activeID == nil, !loadingContext else { notice = "Un autre traitement est en cours."; return }
+        guard activeID == nil, !loadingContext, terminalSessions.isEmpty else { notice = "Un autre traitement est en cours."; return }
         if item.roles.contains(where: { $0 != role && status(item, $0) == .question }) {
             notice = "Réponds d’abord à la question de Copilot sur cette MR."
             return
@@ -233,18 +334,27 @@ final class WidgetModel {
             notice = "Associe le dépôt Git local de \(item.request.project) dans Réglages."
             return
         }
+        let copilotHost = config.copilotEndpoint?.absoluteString
+        if config.copilotHost?.isEmpty == false, copilotHost == nil {
+            notice = "L’hôte Copilot n’est pas valide. Vérifie-le dans Réglages."
+            return
+        }
         let executable: URL
         do { executable = try Copilot.executable(config.cliPath) }
         catch { notice = error.localizedDescription; return }
         let userID = user
+        let currentGeneration = generation
         loadingContext = true
         activeID = id
         notice = nil
         let version = item.feedback(by: userID, role: role).version ?? item.request.sha
         let session = UUID()
-        let record = JobRecord(version: version, session: session, status: .running)
+        let record = JobRecord(version: version, session: session, status: .running,
+                               reviewTarget: firstReview ? item.request : nil, reviewerID: firstReview ? userID : nil,
+                               copilotHost: copilotHost)
         jobs[id] = record
         attempted.insert(id + ":" + version)
+        if firstReview { attempted.insert(firstReviewKey(item)) }
         Task {
             defer {
                 loadingContext = false
@@ -252,26 +362,78 @@ final class WidgetModel {
                 startNextIfNeeded()
             }
             do {
-                let discussions = try await gitlab.discussions(item.request)
+                if firstReview {
+                    let currentDiscussions = try await gitlab.discussions(item.request)
+                    guard try await gitlab.isFirstReview(item.request, user: userID, discussions: currentDiscussions) else {
+                        jobs.removeValue(forKey: id)
+                        return
+                    }
+                }
                 let directory = try jobDirectory(session)
-                let (folder, base) = try await Copilot.prepare(item.request, repository: URL(fileURLWithPath: path), directory: directory)
+                let repository = URL(fileURLWithPath: path)
+                let request: MergeRequest
+                let folder: URL
+                let base: String
+                if role == .reviewer {
+                    (request, folder, base) = try await Copilot.prepareReview(item.request, gitlab: gitlab,
+                                                                            repository: repository, directory: directory)
+                } else {
+                    request = item.request
+                    (folder, base) = try await Copilot.prepare(request, repository: repository, directory: directory)
+                }
                 jobs[id]?.folder = folder
                 jobs[id]?.directory = directory
-                guard let running = jobs[id] else { return }
-                let outcome = try await Copilot.run(executable: executable, role: role, record: running, request: item.request,
-                                                    base: base, discussions: discussions, user: userID)
-                switch outcome {
-                case let .draft(text):
-                    jobs[id]?.status = .verify
-                    jobs[id]?.message = text
-                case let .question(question):
-                    jobs[id]?.status = .question
-                    jobs[id]?.message = question
+                if firstReview { jobs[id]?.reviewTarget = request }
+                let discussions = try await gitlab.discussions(request)
+                guard currentGeneration == generation else {
+                    throw LocalFailure("La connexion GitLab a changé avant le lancement de Copilot.")
                 }
+                let updated = MRItem(request: request, roles: item.roles, discussions: discussions)
+                jobs[id]?.version = role == .reviewer ? request.sha : updated.feedback(by: userID, role: role).version ?? request.sha
+                if let position = items.firstIndex(where: { $0.id == item.id &&
+                    ($0.request.sha == item.request.sha || $0.request.sha == request.sha) }) {
+                    items[position].request = request
+                    items[position].discussions = discussions
+                }
+                guard let running = jobs[id] else { return }
+                let outcome = try await Copilot.run(executable: executable, role: role, record: running, request: request,
+                                                    base: base, discussions: discussions, user: userID)
+                try await complete(outcome, id: id, gitlab: gitlab)
             } catch {
                 jobs[id]?.status = .error
                 jobs[id]?.message = error.localizedDescription
                 notice = error.localizedDescription
+            }
+        }
+    }
+
+    private func complete(_ outcome: Copilot.Outcome, id: String, gitlab: GitLab?) async throws {
+        switch outcome {
+        case let .question(question):
+            jobs[id]?.status = .question
+            jobs[id]?.message = question
+        case let .draft(text):
+            guard let job = jobs[id], let target = job.reviewTarget, let reviewer = job.reviewerID else {
+                jobs[id]?.status = .verify
+                jobs[id]?.message = String(text.prefix(6_000))
+                return
+            }
+            guard config.autopilot, !config.example, config.automatedProjects.contains(config.projectKey(target)),
+                  let gitlab, config.endpoint == gitlab.base else {
+                jobs[id]?.status = .verify
+                jobs[id]?.message = "Autopilot désactivé. Vérifie le compte rendu local."
+                return
+            }
+            let review = try FirstReview.parse(text)
+            switch review.verdict {
+            case .ready:
+                try await gitlab.validateReviewTarget(target, user: reviewer)
+                jobs[id]?.status = .readyToApprove
+                jobs[id]?.message = "Première revue terminée. Ouvre GitLab pour contrôler et valider la MR."
+            case .changes:
+                try await gitlab.publishFirstReview(review, for: target, user: reviewer)
+                jobs[id]?.status = .changesRequested
+                jobs[id]?.message = "Retour publié. GitLab a confirmé la demande de modifications."
             }
         }
     }
@@ -284,6 +446,7 @@ final class WidgetModel {
             NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == "com.apple.Terminal" }?.activate()
             return
         }
+        guard activeID == nil, terminalSessions.isEmpty else { notice = "Un autre traitement est en cours."; return }
         do {
             let script = try Copilot.terminal(executable: Copilot.executable(config.cliPath), role: role, record: record)
             terminalSessions.insert(record.session)
@@ -309,14 +472,17 @@ final class WidgetModel {
             terminalSessions.remove(job.session)
             let output = directory.appending(path: "terminal-resultat.md")
             if exit == 0, let text = try? String(contentsOf: output, encoding: .utf8) {
-                switch Copilot.outcome(text) {
-                case let .draft(draft):
-                    try? text.write(to: directory.appending(path: "resultat.md"), atomically: true, encoding: .utf8)
-                    jobs[key]?.status = .verify
-                    jobs[key]?.message = draft
-                case let .question(question):
-                    jobs[key]?.status = .question
-                    jobs[key]?.message = question
+                try? text.write(to: directory.appending(path: "resultat.md"), atomically: true, encoding: .utf8)
+                let gitlab = job.reviewTarget == nil ? nil : client()
+                terminalSessions.insert(job.session)
+                Task {
+                    defer { terminalSessions.remove(job.session); startNextIfNeeded() }
+                    do { try await complete(Copilot.outcome(text), id: key, gitlab: gitlab) }
+                    catch {
+                        jobs[key]?.status = .error
+                        jobs[key]?.message = error.localizedDescription
+                        notice = error.localizedDescription
+                    }
                 }
             } else if exit == 130 {
                 jobs[key]?.status = .question
@@ -346,11 +512,19 @@ final class WidgetModel {
     }
 
     private func client() -> GitLab? {
-        guard let endpoint = config.endpoint, let token = Credentials.token(for: endpoint), !token.isEmpty else {
+        guard let endpoint = config.endpoint else {
+            notice = "Configure une instance GitLab HTTPS dans Réglages."
+            return nil
+        }
+        if config.useGlab == true {
+            do { return try GitLab.glabClient(base: endpoint) }
+            catch { notice = error.localizedDescription; return nil }
+        }
+        guard let token = Credentials.token(for: endpoint), !token.isEmpty else {
             notice = "Configure l’instance GitLab et un jeton de lecture dans Réglages."
             return nil
         }
-        return GitLab(base: endpoint, token: token)
+        return GitLab(base: endpoint, authentication: .token(token))
     }
 
     private func key(_ item: MRItem, _ role: Role) -> String {
@@ -409,6 +583,6 @@ final class WidgetModel {
             for (role, status) in entry.3 { demoJobs[key(item, role)] = status }
             return item
         }
-        unread = ["demo/42"]
+        unread = Set(items.filter { $0.request.iid == 42 }.map { notificationKey(for: $0, event: .review) })
     }
 }
